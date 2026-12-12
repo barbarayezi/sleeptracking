@@ -29,6 +29,21 @@ API_BASE = "https://api.prod.whoop.com/developer/v2"
 # Default scopes needed for sleep + recovery + cycle data
 SCOPES = ["offline", "read:sleep", "read:recovery", "read:cycles", "read:workout", "read:profile", "read:body_measurement"]
 
+# ── Transient-vs-permanent auth failure policy ───────
+# A 4xx from the token endpoint is NOT proof that the refresh token is dead:
+# Whoop answers the same `invalid_request` when the request itself was
+# truncated in flight (flaky proxy / dropped TLS connection), which is exactly
+# what happened on 2026-11-30 — one mangled refresh permanently disconnected the
+# app even though the token stayed valid for days. So we count consecutive
+# rejected refreshes and only declare a hard auth failure after several of them
+# spread over a meaningful window; until then the sync loop keeps retrying.
+AUTH_FAIL_HARD_AFTER = 3           # consecutive rejected refreshes
+AUTH_FAIL_HARD_WINDOW = 6 * 3600   # ...spanning at least this long (seconds)
+
+# _meta keys for the retry state
+_META_FAIL_COUNT = "whoop_refresh_fail_count"
+_META_FIRST_FAIL = "whoop_refresh_first_fail_at"
+
 # ── Token helpers ────────────────────────────────────
 
 
@@ -110,6 +125,42 @@ def _set_whoop_meta(key, value):
             conn.close()
     except Exception:
         pass
+
+
+def _record_refresh_failure(detail):
+    """Count one rejected token request. Returns the detail string only when
+    the failure has persisted long enough to be treated as a hard auth error
+    (see AUTH_FAIL_HARD_AFTER / AUTH_FAIL_HARD_WINDOW); otherwise returns ''.
+
+    Until promotion the caller raises a retryable error, so the next sync
+    cycle tries the refresh again instead of the app sitting "disconnected"
+    forever on a single transport hiccup."""
+    now = int(time.time())
+    try:
+        first = int(_get_whoop_meta(_META_FIRST_FAIL) or 0)
+    except (TypeError, ValueError):
+        first = 0
+    if not first:
+        first = now
+    try:
+        count = int(_get_whoop_meta(_META_FAIL_COUNT) or 0) + 1
+    except (TypeError, ValueError):
+        count = 1
+    _set_whoop_meta(_META_FIRST_FAIL, first)
+    _set_whoop_meta(_META_FAIL_COUNT, count)
+
+    if count >= AUTH_FAIL_HARD_AFTER and (now - first) >= AUTH_FAIL_HARD_WINDOW:
+        _set_whoop_meta("whoop_auth_error", detail)
+        return detail
+    return ""
+
+
+def _clear_refresh_failure():
+    """Reset the retry counters and any recorded hard auth error (token
+    request succeeded, or the user disconnected deliberately)."""
+    _set_whoop_meta(_META_FAIL_COUNT, 0)
+    _set_whoop_meta(_META_FIRST_FAIL, 0)
+    _set_whoop_meta("whoop_auth_error", "")
 
 
 def _acquire_refresh_lock(ttl_seconds=120, wait_max_seconds=8):
@@ -307,31 +358,46 @@ class WhoopClient:
         """Make a token exchange request to the Whoop OAuth endpoint.
         Uses form-encoded POST with client credentials in body (matching official whoop-sdk).
 
-        4xx (other than 429 rate-limit) means the token/credentials were
-        rejected by Whoop. Historically this wiped the stored token, which made
-        a single transient failure (e.g. a refresh-token rotation race between
-        the two auto-syncing instances) permanently disconnect the app. We now
-        KEEP the token and record the exact Whoop error in _meta so the UI can
-        surface it and the user re-authorizes deliberately; the app reports
-        "not connected" via the whoop_auth_error flag instead of silently
-        deleting the token."""
+        A 4xx (other than 429 rate-limit) is ambiguous: Whoop returns the same
+        `invalid_request` for a genuinely dead refresh token AND for a request
+        that was truncated in flight (flaky proxy / dropped TLS connection).
+        Treating the first 4xx as permanent is what silently disconnected the
+        app for days. So we keep the stored token, count the rejection, and
+        only record a hard auth error after the failure has persisted for
+        AUTH_FAIL_HARD_WINDOW; earlier attempts raise a retryable error so the
+        next sync cycle tries again. The token is never deleted here."""
         try:
             resp = requests.post(TOKEN_URL, data=data, timeout=30)
             resp.raise_for_status()
+            # Token endpoint accepted us — clear any retry state / hard error.
+            try:
+                _clear_refresh_failure()
+                self._auth_error = ""
+            except Exception:
+                pass
             return resp.json()
         except requests.exceptions.HTTPError as e:
             status = e.response.status_code
             text = e.response.text[:500]
             if 400 <= status < 500 and status != 429:
-                msg = f"Whoop 授权已失效（HTTP {status}），请重新连接"
-                detail = f"Whoop 授权已失效（HTTP {status}）: {text}"
+                detail = f"Whoop 授权请求被拒绝（HTTP {status}）: {text}"
+                hard = ""
                 try:
-                    _set_whoop_meta("whoop_auth_error", detail)
-                    self._auth_error = detail
+                    hard = _record_refresh_failure(detail)
                 except Exception:
                     pass
-                # Short message for the UI; full Whoop body kept in _meta.
-                raise PermissionError(msg)
+                if hard:
+                    self._auth_error = hard
+                    # Short message for the UI; full Whoop body kept in _meta.
+                    raise PermissionError(
+                        f"Whoop 授权已失效（HTTP {status}），请重新连接"
+                    )
+                # Fewer than the hard-failure threshold — likely transient.
+                # Retryable error, NOT PermissionError (that would make the UI
+                # demand re-authorization for a network hiccup).
+                raise RuntimeError(
+                    f"Whoop 授权刷新暂时失败（HTTP {status}），将在后续同步周期自动重试"
+                )
             raise RuntimeError(f"Token request failed: {status} {text}")
 
     # ── Authentication state ──────────────────────────
@@ -365,7 +431,7 @@ class WhoopClient:
         _delete_tokens()
         self._tokens = None
         try:
-            _set_whoop_meta("whoop_auth_error", "")
+            _clear_refresh_failure()
             self._auth_error = ""
         except Exception:
             pass
