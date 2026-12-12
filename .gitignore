@@ -4,6 +4,8 @@ sleep_tracker.db-wal
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
 venv/
 .logs/
 .active_port
@@ -28,3 +30,9 @@ design-drafts/
 /scripts/render_deploy.py
 # Whoop sync watchdog run output (machine-specific log, not source)
 scripts/whoop_watchdog_result.txt
+
+# macOS Finder metadata
+.DS_Store
+
+# agent review skill local state (machine-specific)
+.agent-review/
