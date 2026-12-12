@@ -47,7 +47,9 @@ pip install -r requirements.txt
 python app.py    # 启动在 localhost:5001（或 5002，端口冲突时自动切换）
 ```
 
-**生产运行：** launchd 服务 `com.sleeptracking.server`（`~/Library/LaunchAgents/`）常驻运行 `app.py`，端口 `61023`，日志写入 `sleeptracker_launchd.log`。核心文件路径不可随意移动，launchd plist 里有硬编码引用。
+**生产运行：** launchd 服务 `com.sleeptracking.server`（`~/Library/LaunchAgents/`）常驻运行 `app.py`，端口 `61023`，日志写入 `~/Library/Logs/sleeptracking-server.log`。核心文件路径不可随意移动，launchd plist 里有硬编码引用。
+
+> 日志**不要**写回 `~/Documents` 下的仓库目录：该目录受 TCC 保护，落在里面的日志文件会带上 `com.apple.macl` 属性，launchd 再次打开时会在 spawn 阶段直接以 `EX_CONFIG (78)` 失败（2026-12-07 踩过）。plist 里同时设了 `NO_PROXY=*`，避免系统代理指向未启动的 Clash `127.0.0.1:7897` 导致同步 `ProxyError`。
 
 ## API 路由
 

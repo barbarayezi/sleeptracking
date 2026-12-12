@@ -566,6 +566,30 @@ def sync_workouts(days_back=30):
     return {"synced": synced}
 
 
+def get_cloud_latest_updated_at():
+    """Return the newest `updated_at` ISO-8601 (UTC) currently in Whoop cloud.
+
+    Two `limit=1` requests (sleep + cycle) — cheap enough for a 30-min loop.
+    Lets the UI distinguish two very different failures:
+      * cloud stale            -> strap/phone never uploaded (upstream problem)
+      * cloud fresh but no sleep -> sleep not scored yet / still asleep
+    """
+    client = WhoopClient()
+    if not client.is_authenticated():
+        return None
+    latest = None
+    for fetcher in (client.get_sleep_data, client.get_cycle_data):
+        try:
+            records, _ = fetcher(limit=1)
+        except Exception:
+            continue
+        for rec in records or []:
+            ts = rec.get("updated_at") or rec.get("created_at")
+            if ts and (latest is None or str(ts) > str(latest)):
+                latest = ts
+    return latest
+
+
 def sync_all_whoop(days_back=30):
     """Run all Whoop syncs and return combined stats."""
     sleep_stats = sync_sleep_data(days_back)
@@ -585,6 +609,13 @@ def sync_all_whoop(days_back=30):
         + workout_stats.get("synced", 0)
     )
 
+    # 云端最新更新时间：用来区分「云端没数据」和「本应用没同步」。
+    cloud_latest = None
+    try:
+        cloud_latest = get_cloud_latest_updated_at()
+    except Exception:
+        cloud_latest = None
+
     stats = {
         "created": created,
         "updated": updated,
@@ -592,5 +623,6 @@ def sync_all_whoop(days_back=30):
         "sleep": sleep_stats,
         "daily": daily_stats,
         "workouts": workout_stats,
+        "cloud_latest_at_utc": cloud_latest,
     }
     return stats

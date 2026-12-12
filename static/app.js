@@ -558,6 +558,21 @@ const App = {
                     : '';
             }
 
+            // Whoop 云端最后一笔数据时间：一眼区分「云端没数据」和「本应用没同步」
+            let cloudTxt = '';
+            let cloudAgeH = null;
+            if (d.cloud_latest_at) {
+                const cd = new Date(d.cloud_latest_at);
+                if (!isNaN(cd.getTime())) {
+                    const p = (n) => String(n).padStart(2, '0');
+                    cloudTxt = p(cd.getMonth() + 1) + '-' + p(cd.getDate()) + ' '
+                        + p(cd.getHours()) + ':' + p(cd.getMinutes());
+                    cloudAgeH = (Date.now() - cd.getTime()) / 3600000;
+                    lastSyncEl.textContent += (lastSyncEl.textContent ? ' · ' : '')
+                        + '☁️ Whoop 云端最新：' + cloudTxt;
+                }
+            }
+
             const hour = new Date().getHours();
             const missingDays = d.missing_days || 0;
 
@@ -574,11 +589,18 @@ const App = {
                     '请打开 Whoop App 确认手环已连接并手动同步一次；' +
                     '同步后本应用会在几分钟内自动补上。';
                 alertEl.style.display = 'block';
-            } else if (connected && d.sleep_count === 0 && hour >= 9) {
-                alertEl.innerHTML = '⚠️ <strong>今天（' + d.date +
-                    '）的睡眠数据还没收到。</strong>数据还没从 Whoop 云端同步过来（可能蓝牙未连、Whoop App 尚未上传、或这段睡眠周期还没判定完成）。' +
-                    '请打开 Whoop App 确认手环已连接并手动同步一次；' +
-                    '同步后本应用会在几分钟内自动补上。';
+            } else if (connected && d.sleep_count === 0 && hour >= 8) {
+                if (cloudAgeH !== null && cloudAgeH > 3) {
+                    alertEl.innerHTML = '⚠️ <strong>今天（' + d.date +
+                        '）的睡眠数据还没收到。</strong>Whoop 云端最后一笔数据是 <strong>' +
+                        cloudTxt + '</strong>，之后就没再更新——问题出在「手环 → 手机 App → 云端」这段上传，不是本应用。' +
+                        '请打开 Whoop App 确认手环已连接并手动同步一次（顺便检查：后台 App 刷新是否开启、是否开了低电量模式）。';
+                } else {
+                    alertEl.innerHTML = '⚠️ <strong>今天（' + d.date +
+                        '）的睡眠数据还没收到。</strong>数据还没从 Whoop 云端同步过来（可能蓝牙未连、Whoop App 尚未上传、或这段睡眠周期还没判定完成）。' +
+                        '请打开 Whoop App 确认手环已连接并手动同步一次；' +
+                        '同步后本应用会在几分钟内自动补上。';
+                }
                 alertEl.style.display = 'block';
             } else {
                 alertEl.style.display = 'none';

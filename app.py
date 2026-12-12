@@ -2353,11 +2353,31 @@ def _set_meta(key, value):
 
 
 def _record_sync_time():
-    """Stamp the last successful Whoop sync time, stored in Beijing time (+8)
-    so it matches the timezone all other displayed times use in this app."""
-    from datetime import datetime, timedelta
-    beijing = datetime.now() + timedelta(hours=8)
+    """Stamp the last successful Whoop sync time as Beijing time (+8).
+
+    Use the *UTC* clock: `datetime.now()` is UTC on Render but already +08:00
+    on the local Mac, so adding 8h unconditionally produced a timestamp 8
+    hours in the future on the local instance.
+    """
+    from datetime import datetime, timezone, timedelta
+    beijing = datetime.now(timezone.utc) + timedelta(hours=8)
     _set_meta("last_whoop_sync", beijing.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def _whoop_utc_to_beijing_iso(ts):
+    """Convert Whoop's UTC timestamp to an ISO string with +08:00 offset.
+
+    '2026-12-08T23:43:09.775Z' -> '2026-12-09T07:43:09+08:00'
+    Keeping the offset lets the browser compute the age reliably.
+    """
+    from datetime import datetime, timezone, timedelta
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return dt.astimezone(timezone(timedelta(hours=8))).strftime(
+            "%Y-%m-%dT%H:%M:%S+08:00"
+        )
+    except (ValueError, TypeError):
+        return None
 
 
 def _sync_stats_succeeded(stats):
@@ -2408,6 +2428,16 @@ def _stamp_sync_outcome(stats):
     """Record sync outcome: refresh last_sync_at only on real data movement;
     otherwise persist the reason so the UI can surface the failure."""
     try:
+        # 云端最新数据时间每次都刷新（哪怕本轮没写入新记录），
+        # 它是判断「上游没上传」还是「本应用没同步」的关键依据。
+        cloud_utc = stats.get("cloud_latest_at_utc") if isinstance(stats, dict) else None
+        if cloud_utc:
+            cloud_bj = _whoop_utc_to_beijing_iso(cloud_utc)
+            if cloud_bj:
+                _set_meta("whoop_cloud_latest", cloud_bj)
+    except Exception:
+        pass
+    try:
         if _sync_stats_succeeded(stats):
             _record_sync_time()
             _set_meta("last_whoop_sync_error", "")
@@ -2417,6 +2447,83 @@ def _stamp_sync_outcome(stats):
             print(f"[sync] no data synced: {err}")
     except Exception as e:
         print(f"[sync] failed to stamp outcome: {e}")
+
+
+# 早上 8 点后今日睡眠仍未到 → 本机桌面通知（仅 macOS 的 launchd 进程）
+_MISSING_SLEEP_NOTIFY_HOUR = 8
+_MISSING_SLEEP_STALE_HOURS = 3
+
+
+def _maybe_notify_missing_sleep():
+    """Once per day after 08:00, notify if today's sleep is still missing AND
+    the Whoop cloud itself has been stale for hours.
+
+    The staleness guard avoids false alarms when the user simply sleeps in:
+    in that case the strap keeps uploading HR/cycle data, so the cloud is fresh
+    even though no sleep record exists yet. Only a *stale cloud* + missing sleep
+    means the strap→phone→cloud upload is actually broken.
+
+    Runs only on macOS (the local launchd service); Render/Linux skips it.
+    """
+    import platform
+    if platform.system() != "Darwin":
+        return
+    from datetime import datetime, timedelta
+
+    now = datetime.now()
+    if now.hour < _MISSING_SLEEP_NOTIFY_HOUR:
+        return
+    today = now.strftime("%Y-%m-%d")
+    if _get_meta("missing_sleep_notify_date") == today:
+        return
+    try:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM sleep_records WHERE record_date = ?", (today,)
+            ).fetchone()
+            count = int(row[0]) if row else 0
+        finally:
+            conn.close()
+    except Exception:
+        return
+    if count > 0:
+        return
+
+    cloud_iso = _get_meta("whoop_cloud_latest", None)
+    stale = True
+    if cloud_iso:
+        try:
+            dt = datetime.fromisoformat(cloud_iso)
+            stale = (now.astimezone(dt.tzinfo) - dt) > timedelta(
+                hours=_MISSING_SLEEP_STALE_HOURS
+            )
+        except (ValueError, TypeError):
+            stale = True
+    if not stale:
+        return
+
+    try:
+        import subprocess
+        if cloud_iso:
+            cloud_txt = cloud_iso[5:16].replace("T", " ")
+            msg = (
+                f"今天（{today}）的睡眠数据还没到，Whoop 云端最后更新于 {cloud_txt}。"
+                "请打开 Whoop App 手动同步一次。"
+            )
+        else:
+            msg = f"今天（{today}）的睡眠数据还没到，请打开 Whoop App 手动同步一次。"
+        subprocess.run(
+            ["osascript", "-e",
+             f'display notification {json.dumps(msg, ensure_ascii=False)} '
+             f'with title "睡眠数据还没到"'],
+            timeout=10, check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        print("[notify] missing-sleep desktop notification sent")
+    except Exception as e:
+        print(f"[notify] failed: {e}")
+    _set_meta("missing_sleep_notify_date", today)
 
 
 # ── Async Whoop sync (non-blocking) ────────────
@@ -2517,12 +2624,15 @@ def sync_health():
     to the client, which knows the user's real local time — this endpoint only
     returns the raw facts.
     """
-    from datetime import datetime, timedelta
+    from datetime import datetime, timezone, timedelta
     from database import get_connection
-    date = request.args.get('date') or (datetime.now() + timedelta(hours=8)).strftime("%Y-%m-%d")
+    date = request.args.get('date') or (
+        datetime.now(timezone.utc) + timedelta(hours=8)
+    ).strftime("%Y-%m-%d")
     try:
         conn = get_connection()
         try:
+            conn.execute("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT)")
             cur = conn.execute(
                 "SELECT COUNT(*) AS c FROM sleep_records WHERE record_date = ?", (date,)
             )
@@ -2536,6 +2646,17 @@ def sync_health():
             cur3 = conn.execute("SELECT MAX(record_date) AS d FROM sleep_records")
             row3 = cur3.fetchone()
             last_record_date = (row3[0] if row3 else None)
+            # 一次性读出 _meta 与 token：到 Turso 每建一次连接都很慢，合并查询
+            # 比连续调用 _get_meta()/WhoopClient() 快一个数量级。
+            mrows = conn.execute(
+                "SELECT key, value FROM _meta WHERE key IN "
+                "('last_whoop_sync','last_whoop_sync_error','whoop_cloud_latest','whoop_auth_error')"
+            ).fetchall()
+            meta = {r[0]: r[1] for r in mrows}
+            trow = conn.execute(
+                "SELECT access_token FROM whoop_tokens WHERE id = 1"
+            ).fetchone()
+            has_token = bool(trow and trow[0])
         finally:
             conn.close()
     except Exception as e:
@@ -2546,6 +2667,7 @@ def sync_health():
             "has_history": None,
             "last_sync_at": _get_meta("last_whoop_sync", None),
             "last_sync_error": _get_meta("last_whoop_sync_error", None),
+            "cloud_latest_at": _get_meta("whoop_cloud_latest", None),
             "authenticated": _whoop_authenticated(),
             "db_error": True,
             "error": str(e),
@@ -2567,11 +2689,14 @@ def sync_health():
         "has_history": total > 0,
         "last_record_date": last_record_date,
         "missing_days": missing_days,
-        "last_sync_at": _get_meta("last_whoop_sync", None),
+        "last_sync_at": meta.get("last_whoop_sync"),
         # 非空 → 上一次同步“跑了但没拿到数据”，前端据此报警而非显示假的成功时间
-        "last_sync_error": _get_meta("last_whoop_sync_error", None),
+        "last_sync_error": meta.get("last_whoop_sync_error"),
+        # Whoop 云端最后一次有任何数据的时间（ISO +08:00）。用于区分
+        # 「云端没数据/手环没上传」和「本应用没同步」。
+        "cloud_latest_at": meta.get("whoop_cloud_latest"),
         # 由后端权威判定连接状态，前端不再依赖 DOM 文本猜测
-        "authenticated": _whoop_authenticated(),
+        "authenticated": bool(has_token) and not meta.get("whoop_auth_error"),
     })
 
 
@@ -2870,7 +2995,19 @@ def _background_sync_loop(interval_minutes=30):
                 pass
             print(f"[auto-sync] 鉴权失败，等待下次重试: {e}")
         except Exception as e:
+            # Surface the real reason instead of leaving a stale "last sync"
+            # line; transient token-refresh failures land here and the next
+            # cycle retries automatically.
+            try:
+                _set_meta("last_whoop_sync_error", str(e)[:300] or "同步出错")
+            except Exception:
+                pass
             print(f"[auto-sync] sync error: {e}")
+        # 每轮同步后检查一次：早上 8 点后今日睡眠还缺、且云端也停更 → 发桌面通知
+        try:
+            _maybe_notify_missing_sleep()
+        except Exception as e:
+            print(f"[notify] check failed: {e}")
         time.sleep(interval_minutes * 60)
 
 
